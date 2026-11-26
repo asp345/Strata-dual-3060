@@ -1,0 +1,21 @@
+{
+  "arch": "inkling2_loop",
+  "exe": "/home/asp345/dev/inkling-run/engine/strata-inkling-pre",
+  "args": [
+    "--native", "/home/asp345/dev/models-inkling/Inkling-2-Mini-SQ-15/Inkling-2-Mini-SQ-15.strata",
+    "--gpus", "2",
+    "--layer-split", "auto",
+    "--kv", "k8v8",
+    "--chunk", "512",
+    "--max-context", "262144",
+    "--parallel", "1",
+    "--draft", "off"
+  ],
+  "cwd": "/home/asp345/dev/Strata/terminal",
+  "log": "/home/asp345/dev/inkling-run/logs/server-engine.log",
+  "env": {
+    "LD_LIBRARY_PATH": "/home/asp345/dev/inkling-run/engine",
+    "IK2_KV_PREALLOC": "1"
+  },
+  "parallel": 1
+}

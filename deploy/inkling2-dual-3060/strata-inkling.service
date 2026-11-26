@@ -1,0 +1,20 @@
+[Unit]
+Description=Strata Inkling-2-Mini SQ-15 server (OpenAI/Anthropic API, 2x RTX 3060, 256K context)
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/asp345/dev/Strata/terminal
+ExecStart=/home/asp345/dev/inkling-run/serve-venv/bin/python -m serve.server \
+  --engine strata \
+  --config /home/asp345/dev/Strata/deploy/inkling2-dual-3060/strata.json \
+  --tokenizer /home/asp345/dev/inkling-run/tok/ik2 \
+  --port 8080
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+KillSignal=SIGINT
+
+[Install]
+WantedBy=default.target
