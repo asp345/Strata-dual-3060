@@ -670,6 +670,329 @@ __global__ void __launch_bounds__(128) k_ink_flash_gqa_merge(
     out[obase] = val;
 }
 
+// ============================================================================
+// K8V8 decode attention of a global visit, tiled through shared memory (the split-K grid and partials of k_ink_flash_gqa_splitk,
+// merged by k_ink_flash_gqa_merge). Each warp walks tiles of 16 keys: Q.K with two lanes per key (one shuffle per key pair, none
+// per dimension), the tile's softmax maximum and rescale once per tile, P.V with four dimensions per lane; the warp's next tile is
+// copied in with cp.async while the current one is computed. K and V stay int8 until the dot products: the per-key scales multiply
+// the Q.K sum and the probability (s_k * sum q*k8, (p * s_v) * v8), the int8 values convert to fp32 exactly.
+// ============================================================================
+constexpr int kInkK8TileKeys = 16;
+constexpr int kInkK8KRow     = kInkHeadDim + 16;   // padded K row: the 2-lanes-per-key 16-byte reads of a phase hit 32 distinct banks
+constexpr int kInkK8Warps    = 4;
+
+template <int VBits>
+struct InkK8WarpTiles {
+    static constexpr int kVRow    = kInkHeadDim * VBits / 8;   // 128 bytes (K8V8) or 64 (K8V4: two dims per byte)
+    static constexpr int kVChunks = kVRow / 16;                // 16-byte copies per V row
+    uint8_t k[2][kInkK8TileKeys][kInkK8KRow];
+    uint8_t v[2][kInkK8TileKeys][kVRow];
+    float ks[2][kInkK8TileKeys];
+    float vs[2][kInkK8TileKeys];
+    float4 p[kInkK8TileKeys];   // (p0 * s_v, p1 * s_v, p2 * s_v, 0) of each key of the tile
+};
+
+__device__ __forceinline__ void ink_cp_async16(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t s = (uint32_t)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"(s), "l"(gmem));
+#else
+    *reinterpret_cast<uint4*>(smem) = *reinterpret_cast<const uint4*>(gmem);
+#endif
+}
+__device__ __forceinline__ void ink_cp_async4(void* smem, const void* gmem) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const uint32_t s = (uint32_t)__cvta_generic_to_shared(smem);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" :: "r"(s), "l"(gmem));
+#else
+    *reinterpret_cast<uint32_t*>(smem) = *reinterpret_cast<const uint32_t*>(gmem);
+#endif
+}
+__device__ __forceinline__ void ink_cp_async_commit() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;\n" ::);
+#endif
+}
+__device__ __forceinline__ void ink_cp_async_wait1() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group 1;\n" ::);
+#endif
+}
+
+// 2 packed bytes -> 4 K8V4 dims: nibbles hold (value + 8) so the stored V is unsigned 4-bit
+__device__ __forceinline__ void ink_s4x4_to_f32(uint32_t w, float& f0, float& f1, float& f2, float& f3) {
+    f0 = (float)(int)(w & 0xFu) - 8.0f;
+    f1 = (float)(int)((w >> 4) & 0xFu) - 8.0f;
+    f2 = (float)(int)((w >> 8) & 0xFu) - 8.0f;
+    f3 = (float)(int)((w >> 12) & 0xFu) - 8.0f;
+}
+
+// 4 int8 -> 4 fp32, exact: 0x4B0000uu is 2^23 + uu, with uu = int8 + 128
+__device__ __forceinline__ void ink_s8x4_to_f32(uint32_t w, float& f0, float& f1, float& f2, float& f3) {
+    const uint32_t u = w ^ 0x80808080u;
+    f0 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7650)) - 8388736.0f;
+    f1 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7651)) - 8388736.0f;
+    f2 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7652)) - 8388736.0f;
+    f3 = __uint_as_float(__byte_perm(u, 0x4B000000u, 0x7653)) - 8388736.0f;
+}
+
+template <int VBits>
+__global__ void __launch_bounds__(128) k_ink_flash_gqa_k8_tiled(
+    const float* __restrict__ q,          // [M, 24, 128]
+    const float* __restrict__ rel_table,  // [M, 24, 1025]
+    const float* __restrict__ sinks,      // [M, 24]
+    InkKvVisitDesc kv,                    // global visit, kv_fmt K8V8
+    const int32_t* __restrict__ slots,    // [M] (null -> slot0)
+    int slot0,
+    const int32_t* __restrict__ q_pos,    // [M]
+    float* __restrict__ part_m,           // [M, 24, n_splits]
+    float* __restrict__ part_l,           // [M, 24, n_splits]
+    float* __restrict__ part_o,           // [M, 24, n_splits, 128]
+    int M,
+    int n_splits) {
+    const int kh = blockIdx.x;
+    const int sp = blockIdx.y;
+    const int m  = blockIdx.z;
+    if (kh >= kInkKVHeads || sp >= n_splits || m >= M) return;
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int sl   = slots ? slots[m] : slot0;
+    const int qp   = q_pos[m];
+    const int h0   = 3 * kh;
+    const float scale = 0.08838834764831845f;
+
+    __shared__ __align__(16) float q_s[3][2][68];   // dims 0..63 in [r][0], 64..127 in [r][1] (rows padded: no 2-way conflict)
+    using Tiles = InkK8WarpTiles<VBits>;
+    __shared__ __align__(16) Tiles tiles[kInkK8Warps];
+    for (int i = tid; i < 3 * kInkHeadDim; i += 128) {
+        const int r = i / kInkHeadDim, d = i % kInkHeadDim;
+        q_s[r][d >> 6][d & 63] = q[((size_t)m * kInkHeads + h0 + r) * kInkHeadDim + d];
+    }
+    __syncthreads();
+
+    const int k_len  = max(0, qp + 1);
+    const int per_sp = (k_len + n_splits - 1) / n_splits;
+    const int s_beg  = sp * per_sp;
+    const int s_end  = min(min(qp + 1, s_beg + per_sp), kv.cap_pos);
+    const int n_keys = max(0, s_end - s_beg);
+    const int n_tiles = (n_keys + kInkK8TileKeys - 1) / kInkK8TileKeys;
+    InkK8WarpTiles<VBits>& tw = tiles[warp];
+
+    const int dev_stride = kv.host_cap > 0 ? kv.dev_cap : kv.cap_pos;
+    auto row_index = [&](int kp, bool& host) -> size_t {
+        host = kv.host_cap > 0 && kp >= kv.dev_cap;
+        return host ? (((size_t)sl * kv.host_cap + (kp - kv.dev_cap)) * kInkKVHeads + kh)
+                    : (((size_t)sl * dev_stride + kp) * kInkKVHeads + kh);
+    };
+    auto issue = [&](int t, int b) {
+        const int kb = s_beg + t * kInkK8TileKeys;
+        constexpr int kVChunks = Tiles::kVChunks;
+        constexpr int kVRow    = Tiles::kVRow;
+        constexpr int kVIters   = (kInkK8TileKeys * kVChunks + 31) / 32;
+        if (kv.host_cap > 0 && kb + kInkK8TileKeys > kv.dev_cap) {
+            // Rows in mapped host memory: plain 16-byte loads (whole 128-byte lines per 8 lanes over PCIe), stored to the tile.
+            uint4 kr[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int chunk = lane + 32 * i;
+                const int row = chunk >> 3, c = chunk & 7;
+                const int kp = kb + row;
+                if (kp < s_end) {
+                    bool host;
+                    const size_t hb = row_index(kp, host);
+                    kr[i] = *reinterpret_cast<const uint4*>((host ? kv.h_k_f8 : kv.k_f8) + hb * kInkHeadDim + c * 16);
+                }
+            }
+            uint4 vr[kVIters];
+#pragma unroll
+            for (int i = 0; i < kVIters; ++i) {
+                const int chunk = lane + 32 * i;
+                const int row = chunk / kVChunks, c = chunk - row * kVChunks;
+                const int kp = kb + row;
+                if (kp < s_end) {
+                    bool host;
+                    const size_t hb = row_index(kp, host);
+                    vr[i] = *reinterpret_cast<const uint4*>((host ? kv.h_v_f8 : kv.v_f8) + hb * kVRow + c * 16);
+                }
+            }
+            const int srow = lane & 15;
+            const int skp = kb + srow;
+            float scv = 0.0f;
+            if (skp < s_end) {
+                bool host;
+                const size_t hb = row_index(skp, host);
+                scv = (lane < 16) ? (host ? kv.h_k_sc : kv.k_sc)[hb] : (host ? kv.h_v_sc : kv.v_sc)[hb];
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int chunk = lane + 32 * i;
+                const int row = chunk >> 3, c = chunk & 7;
+                if (kb + row < s_end) *reinterpret_cast<uint4*>(&tw.k[b][row][c * 16]) = kr[i];
+            }
+#pragma unroll
+            for (int i = 0; i < kVIters; ++i) {
+                const int chunk = lane + 32 * i;
+                const int row = chunk / kVChunks, c = chunk - row * kVChunks;
+                if (kb + row < s_end) *reinterpret_cast<uint4*>(&tw.v[b][row][c * 16]) = vr[i];
+            }
+            if (skp < s_end) {
+                if (lane < 16) tw.ks[b][srow] = scv;
+                else           tw.vs[b][srow] = scv;
+            }
+            return;
+        }
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {   // 16 rows x 8 chunks of 16 bytes of K
+            const int chunk = lane + 32 * i;
+            const int row = chunk >> 3, c = chunk & 7;
+            const int kp = kb + row;
+            if (kp < s_end) {
+                const size_t hb = ((size_t)sl * dev_stride + kp) * kInkKVHeads + kh;
+                ink_cp_async16(&tw.k[b][row][c * 16], kv.k_f8 + hb * kInkHeadDim + c * 16);
+            }
+        }
+#pragma unroll
+        for (int i = 0; i < kVIters; ++i) {   // V row: 8 chunks (K8V8) or 4 (K8V4)
+            const int chunk = lane + 32 * i;
+            const int row = chunk / kVChunks, c = chunk - row * kVChunks;
+            const int kp = kb + row;
+            if (kp < s_end) {
+                const size_t hb = ((size_t)sl * dev_stride + kp) * kInkKVHeads + kh;
+                ink_cp_async16(&tw.v[b][row][c * 16], kv.v_f8 + hb * kVRow + c * 16);
+            }
+        }
+        const int row = lane & 15;
+        const int kp = kb + row;
+        if (kp < s_end) {
+            const size_t hb = ((size_t)sl * dev_stride + kp) * kInkKVHeads + kh;
+            if (lane < 16) ink_cp_async4(&tw.ks[b][row], kv.k_sc + hb);
+            else           ink_cp_async4(&tw.vs[b][row], kv.v_sc + hb);
+        }
+    };
+
+    // Split 0 / warp 0 folds the per-query sink (m = sink, one unit of l on lane 0).
+    float mr[3], lr[3], acc[3][4];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        mr[r] = (sp == 0 && warp == 0) ? sinks[(size_t)m * kInkHeads + h0 + r] : -1e30f;
+        lr[r] = (sp == 0 && warp == 0 && lane == 0) ? 1.0f : 0.0f;
+        acc[r][0] = acc[r][1] = acc[r][2] = acc[r][3] = 0.0f;
+    }
+    const float* rt0 = rel_table + ((size_t)m * kInkHeads + h0 + 0) * (kInkRelExtent + 1);
+    const float* rt1 = rel_table + ((size_t)m * kInkHeads + h0 + 1) * (kInkRelExtent + 1);
+    const float* rt2 = rel_table + ((size_t)m * kInkHeads + h0 + 2) * (kInkRelExtent + 1);
+
+    const int j  = lane >> 1;   // the key of this lane in Q.K
+    const int hf = lane & 1;    // its half of the dimensions
+    int b = 0;
+    if (warp < n_tiles) issue(warp, 0);
+    ink_cp_async_commit();
+    for (int t = warp; t < n_tiles; t += kInkK8Warps) {
+        if (t + kInkK8Warps < n_tiles) issue(t + kInkK8Warps, b ^ 1);
+        ink_cp_async_commit();
+        ink_cp_async_wait1();
+        __syncwarp();
+
+        const int kp = s_beg + t * kInkK8TileKeys + j;
+        const bool valid = kp < s_end;
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f;
+        const uint8_t* krow = &tw.k[b][j][hf * 64];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint4 kw = *reinterpret_cast<const uint4*>(krow + c * 16);
+            const uint32_t ws[4] = {kw.x, kw.y, kw.z, kw.w};
+#pragma unroll
+            for (int wi = 0; wi < 4; ++wi) {
+                float f0, f1, f2, f3;
+                ink_s8x4_to_f32(ws[wi], f0, f1, f2, f3);
+                const int dd = c * 16 + wi * 4;
+                const float4 qa = *reinterpret_cast<const float4*>(&q_s[0][hf][dd]);
+                const float4 qb = *reinterpret_cast<const float4*>(&q_s[1][hf][dd]);
+                const float4 qc = *reinterpret_cast<const float4*>(&q_s[2][hf][dd]);
+                d0 = fmaf(qa.x, f0, fmaf(qa.y, f1, fmaf(qa.z, f2, fmaf(qa.w, f3, d0))));
+                d1 = fmaf(qb.x, f0, fmaf(qb.y, f1, fmaf(qb.z, f2, fmaf(qb.w, f3, d1))));
+                d2 = fmaf(qc.x, f0, fmaf(qc.y, f1, fmaf(qc.z, f2, fmaf(qc.w, f3, d2))));
+            }
+        }
+        d0 += __shfl_xor_sync(0xFFFFFFFFu, d0, 1);
+        d1 += __shfl_xor_sync(0xFFFFFFFFu, d1, 1);
+        d2 += __shfl_xor_sync(0xFFFFFFFFu, d2, 1);
+        float s[3] = {-1e30f, -1e30f, -1e30f};
+        if (valid) {
+            const float kq = tw.ks[b][j] * scale;
+            const int dist = min(max(qp - kp, 0), kInkRelExtent);
+            s[0] = d0 * kq + rt0[dist];
+            s[1] = d1 * kq + rt1[dist];
+            s[2] = d2 * kq + rt2[dist];
+        }
+        float pv[3];
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const float mn = fmaxf(mr[r], warp_max(s[r]));
+            const float al = __expf(mr[r] - mn);
+            const float p  = valid ? __expf(s[r] - mn) : 0.0f;
+            lr[r] = lr[r] * al + (hf == 0 ? p : 0.0f);
+            acc[r][0] *= al; acc[r][1] *= al; acc[r][2] *= al; acc[r][3] *= al;
+            mr[r] = mn;
+            pv[r] = p;
+        }
+        if (hf == 0) {
+            const float vsc = valid ? tw.vs[b][j] : 0.0f;
+            tw.p[j] = make_float4(pv[0] * vsc, pv[1] * vsc, pv[2] * vsc, 0.0f);
+        }
+        __syncwarp();
+#pragma unroll 4
+        for (int jj = 0; jj < kInkK8TileKeys; ++jj) {
+            const float4 pp = tw.p[jj];
+            float v0, v1, v2, v3;
+            if (VBits == 8) {
+                ink_s8x4_to_f32(*reinterpret_cast<const uint32_t*>(&tw.v[b][jj][lane * 4]), v0, v1, v2, v3);
+            } else {
+                ink_s4x4_to_f32(*reinterpret_cast<const uint16_t*>(&tw.v[b][jj][lane * 2]), v0, v1, v2, v3);
+            }
+            acc[0][0] = fmaf(pp.x, v0, acc[0][0]); acc[0][1] = fmaf(pp.x, v1, acc[0][1]);
+            acc[0][2] = fmaf(pp.x, v2, acc[0][2]); acc[0][3] = fmaf(pp.x, v3, acc[0][3]);
+            acc[1][0] = fmaf(pp.y, v0, acc[1][0]); acc[1][1] = fmaf(pp.y, v1, acc[1][1]);
+            acc[1][2] = fmaf(pp.y, v2, acc[1][2]); acc[1][3] = fmaf(pp.y, v3, acc[1][3]);
+            acc[2][0] = fmaf(pp.z, v0, acc[2][0]); acc[2][1] = fmaf(pp.z, v1, acc[2][1]);
+            acc[2][2] = fmaf(pp.z, v2, acc[2][2]); acc[2][3] = fmaf(pp.z, v3, acc[2][3]);
+        }
+        __syncwarp();
+        b ^= 1;
+    }
+
+    // Merge the 4 warps of this split for each of the 3 Q heads -> part_m / part_l / part_o (as k_ink_flash_gqa_splitk).
+    __shared__ float sm_m[4], sm_l[4], sm_a[4][kInkHeadDim];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const float lw = warp_sum(lr[r]);
+        if (lane == 0) { sm_m[warp] = mr[r]; sm_l[warp] = lw; }
+        sm_a[warp][lane * 4 + 0] = acc[r][0];
+        sm_a[warp][lane * 4 + 1] = acc[r][1];
+        sm_a[warp][lane * 4 + 2] = acc[r][2];
+        sm_a[warp][lane * 4 + 3] = acc[r][3];
+        __syncthreads();
+        if (warp == 0) {
+            const float mg = fmaxf(fmaxf(sm_m[0], sm_m[1]), fmaxf(sm_m[2], sm_m[3]));
+            const float w0 = sm_l[0] > 0.0f ? __expf(sm_m[0] - mg) : 0.0f;
+            const float w1 = sm_l[1] > 0.0f ? __expf(sm_m[1] - mg) : 0.0f;
+            const float w2 = sm_l[2] > 0.0f ? __expf(sm_m[2] - mg) : 0.0f;
+            const float w3 = sm_l[3] > 0.0f ? __expf(sm_m[3] - mg) : 0.0f;
+            const float lt = sm_l[0] * w0 + sm_l[1] * w1 + sm_l[2] * w2 + sm_l[3] * w3;
+            const size_t idx_sp = ((size_t)m * kInkHeads + h0 + r) * n_splits + sp;
+            if (lane == 0) { part_m[idx_sp] = mg; part_l[idx_sp] = lt; }
+            *(float4*)(part_o + idx_sp * kInkHeadDim + lane * 4) = make_float4(
+                sm_a[0][lane * 4 + 0] * w0 + sm_a[1][lane * 4 + 0] * w1 + sm_a[2][lane * 4 + 0] * w2 + sm_a[3][lane * 4 + 0] * w3,
+                sm_a[0][lane * 4 + 1] * w0 + sm_a[1][lane * 4 + 1] * w1 + sm_a[2][lane * 4 + 1] * w2 + sm_a[3][lane * 4 + 1] * w3,
+                sm_a[0][lane * 4 + 2] * w0 + sm_a[1][lane * 4 + 2] * w1 + sm_a[2][lane * 4 + 2] * w2 + sm_a[3][lane * 4 + 2] * w3,
+                sm_a[0][lane * 4 + 3] * w0 + sm_a[1][lane * 4 + 3] * w1 + sm_a[2][lane * 4 + 3] * w2 + sm_a[3][lane * 4 + 3] * w3);
+        }
+        __syncthreads();
+    }
+}
+
 // Prefill / Large-M Flash-GQA with 3-Head GQA KV Sharing (reads K and V ONCE for all 3 Q heads -> 3x faster prefill!)
 // Grid: (8 KV heads, M tokens), Block: 128 threads (4 warps)
 __global__ void __launch_bounds__(128) k_ink_flash_gqa_gqa3(

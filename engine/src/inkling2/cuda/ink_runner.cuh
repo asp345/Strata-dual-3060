@@ -297,6 +297,11 @@ struct InkCudaModel {
     InkLayerMoeInfo moe_info_peer[24]{};
     bool layer_has_host[24] = {};
     bool layer_has_peer[24] = {};
+    // Per-stage hybrid engines of a layer-split pipeline: stage 0 is `hybrid` itself (declared below),
+    // stage s > 0 holds its own doorbell / staging / stats on its own card and shares the host arena
+    // and the CPU pool through hybrid.attach_peer. Nullptr on a single-GPU load.
+    InkHybridEngine* stage_hyb[kMaxStages] = {};
+    InkHybridEngine* stage_hyb_for(int s) { return (s == 0) ? &hybrid : stage_hyb[s]; }
     InkHybridEngine hybrid;
 
     // Exact 2-stage unembed screening index (for BF16 unembed in SQ-20)
@@ -1964,13 +1969,11 @@ struct InkCudaModel {
                 }
             }
             u0 = stage_u[0];
-            // #7093: host experts are computed ONLY on stage 0 (the hybrid branch of the MoE step needs cur_stage == 0). A host expert
-            // on a peer stage would be read as if it sat in that card's VRAM and the output would be garbage, with no error.
+            // Host experts now run on every stage (per-stage InkHybridEngine with its own doorbell on its own card,
+            // #7093 lifted): the leftover of the #7093 check is only the log line telling how much spilled.
             if (ls_peer_host_overflow > 0) {
-                err = "layer split: " + std::to_string(ls_peer_host_overflow) +
-                      " experts of a peer card do not fit in its VRAM, and host experts are computed only on the first card (#7093); "
-                      "give the other card(s) fewer layers (--layer-split), raise --vram-experts-gb, or use one card (--gpus 1)";
-                return false;
+                std::fprintf(stderr, "[InkCUDA] layer split: %zu experts of a peer card go to host RAM (that card's VRAM budget was reached)\n",
+                             ls_peer_host_overflow);
             }
         } else {
             const int n_peer_per_layer = ep2_active ? std::max(1, std::min(man.c.n_experts - 1, (int)std::lround(man.c.n_experts * eff_split))) : 0;
@@ -2069,6 +2072,24 @@ struct InkCudaModel {
             if (!hybrid.alloc_pf_stage(tier_mode ? max_body_all : max_exp_b)) {
                 err = "not enough free VRAM for the 2x prefill staging buffers required by host experts; close other GPU apps or use a smaller quant";
                 return false;
+            }
+            if (ls_active && ls_peer_host_overflow > 0) {
+                // #7093 lifted: every stage of the split gets its own hybrid (doorbell, staging, stats) on its own card,
+                // sharing this stage-0 arena and CPU pool; tier_mode stays off for now on a split (one pool per card comes later).
+                for (int s = 1; s < n_stages; ++s) {
+                    InkHybridEngine* pe = new InkHybridEngine();
+                    INK_CK(cudaSetDevice(stage_gpu[s]));
+                    pe->init_peer_state();
+                    if (!pe->alloc_pf_stage(max_exp_b)) {
+                        delete pe;
+                        err = "not enough free VRAM on GPU " + std::to_string(stage_gpu[s]) + " for the prefill staging buffers of its host experts";
+                        return false;
+                    }
+                    hybrid.attach_peer(pe);
+                    stage_hyb[s] = pe;
+                }
+                INK_CK(cudaSetDevice(primary_gpu));
+                std::fprintf(stderr, "[InkCUDA] layer split: host experts computed on every card's own hybrid engine (%d peer stage(s))\n", n_stages - 1);
             }
         }
         if (tier_mode) {
@@ -2421,6 +2442,15 @@ struct InkCudaModel {
         }
         ep2_active = false; ep2_p2p = false; peer_gpu = -1;
         n_peer_experts = 0; sec4_peer_bytes = 0;
+        for (int s = 1; s < kMaxStages; ++s) {   // peer-stage hybrids of a layer-split load (their own device state)
+            if (stage_hyb[s]) {
+                cudaSetDevice(stage_gpu[s]);
+                stage_hyb[s]->free_all();
+                delete stage_hyb[s];
+                stage_hyb[s] = nullptr;
+            }
+        }
+        cudaSetDevice(primary_gpu);
         hybrid.free_all();
         unembed_screen.free_all();
         for (int i = 0; i < 12; ++i) {
@@ -2622,6 +2652,23 @@ struct InkCudaRunner {
     };
     StageExec ls_stages[InkCudaModel::kMaxStages]{};
     int cur_stage = 0;
+    // Resident CTAs of k_ink_flash_gqa_k8_tiled on each stage's card (SMs x CTAs per SM), 0 below sm_80 (no cp.async).
+    int k8_wave[InkCudaModel::kMaxStages] = {};
+    void init_k8_waves() {
+        const int ns = m.ls_active ? m.n_stages : 1;
+        for (int s = 0; s < ns; ++s) {
+            const int dev = m.ls_active ? m.stage_gpu[s] : m.primary_gpu;
+            const int cc = m.ls_active ? m.stage_cc[s] : m.sm_cc;
+            k8_wave[s] = 0;
+            if (cc < 80) continue;
+            INK_CK(cudaSetDevice(dev));
+            int n_sm = 0, per_sm = 0;
+            INK_CK(cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, dev));
+            INK_CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_ink_flash_gqa_k8_tiled<8>, 128, 0));
+            k8_wave[s] = n_sm * per_sm;
+        }
+        INK_CK(cudaSetDevice(m.primary_gpu));
+    }
     float* h_ls_bounce = nullptr;
     int32_t* h_ls_meta_bounce = nullptr;
 
@@ -2871,6 +2918,7 @@ struct InkCudaRunner {
         kv_dtype = kvd;
         cur_stage = 0;
         cur_moe_ws = &moe_ws;
+        init_k8_waves();
 
         INK_CK(cudaSetDevice(m.primary_gpu));
         (void)ink_verify_shared_cfg();   // STRATA_INK_VERIFY_SHARED_KV: read the switch and run its start-up check here, outside any graph capture
@@ -2958,6 +3006,26 @@ struct InkCudaRunner {
             if (m.all_sf4_vram && max_slots == 1 && kv_dtype != InkKvDtype::FP16 && vram_fit_ctx < std::min(max_ctx, c1_init_dev_cap)) {
                 vram_fit_ctx = std::min(max_ctx, c1_init_dev_cap);
             }
+            // Layer-split: each stage keeps the K/V of the visits it owns, so the plan is bound by the tightest stage, not by the first card.
+            // GPU1 carries more experts (1,664 against 1,408) and so has less room, which the first card's figures overcommitted by about 1 GiB.
+            if (m.ls_active) {
+                int fit_all = vram_fit_ctx;
+                for (int s = 0; s < m.n_stages; ++s) {
+                    size_t sf = 0, stt = 0;
+                    INK_CK(ink_cuda_mem_info(&sf, &stt, m.stage_gpu[s]));
+                    int n_glob_s = 0;
+                    for (int v = 0; v < kInkVisits; ++v) {
+                        const int ip = ink_visit_phys(v);
+                        if (!m.man.c.is_swa[ip] && m.layer_owner[ip] == s) ++n_glob_s;
+                    }
+                    if (n_glob_s <= 0) continue;
+                    const size_t per_pos_s = (size_t)n_glob_s * (size_t)max_slots * per_visit_pos;
+                    const int fit_s = (sf > ws_reserve)
+                        ? (int)std::min<size_t>((size_t)max_ctx, ((sf - ws_reserve) / per_pos_s) & ~(size_t)63) : 0;
+                    fit_all = std::min(fit_all, fit_s);
+                }
+                vram_fit_ctx = fit_all;
+            }
 
             // Check mapped host RAM budget for Host KV Offloading (8 global visits total!)
             const uint64_t host_avail = ink_ram_available_bytes();
@@ -2995,7 +3063,13 @@ struct InkCudaRunner {
                 std::fprintf(stderr, "[InkCUDA] Host KV Offload ON (kv_fmt=%d): 8 global visits = 0 VRAM + %d mapped host tokens (%.1f MiB host RAM)\n",
                              (int)kv_dtype, kv_host_ctx, (double)((size_t)kv_host_ctx * per_pos_all_glob) / (1024.0 * 1024.0));
             } else if (vram_fit_ctx >= max_ctx) {
-                kv_dev_ctx = std::max(256, std::min(max_ctx, (max_slots == 1) ? c1_init_dev_cap : 4096));
+                // The elastic cache grows by allocating the larger buffers next to the old ones and copying, so it stops at about half of the free
+                // VRAM and spills the rest to host (256K: 238,080 of 262,144 positions, decode 26.8 -> 10.4 tok/s). One request that wants the whole
+                // context asks for it up front instead (IK2_KV_PREALLOC=1); the growth path still serves the contexts past it.
+                const char* pre = std::getenv("IK2_KV_PREALLOC");
+                kv_dev_ctx = (pre && pre[0] == '1')
+                    ? std::max(256, max_ctx)
+                    : std::max(256, std::min(max_ctx, (max_slots == 1) ? c1_init_dev_cap : 4096));
                 kv_host_ctx = 0;
                 kv_alloc_ctx = kv_dev_ctx;
             } else if (kv_offload_mode == 0 && host_fit_ctx >= 256) {
@@ -5133,6 +5207,25 @@ struct InkCudaRunner {
                 // warp walk and the merge are the same; only the count differed: 8 for M > 1 against 16 / 32 for M == 1)
                 int n_sp = (M == 1 || mode == 2) ? (is_swa ? 16 : kInkAttnMaxSplits) : kInkAttnSplits;
                 dim3 gsp(kInkKVHeads, n_sp, M);
+                // The tiled kernel takes the global visit of a decode or verify step on sm_80+ with K8V8 / K8V4 KV: it walks 16-key tiles
+                // through shared memory with cp.async double buffering and reads every byte of the visit once (the split-K grid below reads the
+                // same bytes but with a key at a time and no overlap, which is DRAM bound past ~64K).
+                const int stg = m.ls_active ? cur_stage : 0;
+                bool tiled_done = false;
+                if (mode != 2 && !is_swa && M <= 16 && cur_cc >= 80 && k8_wave[stg] > 0
+                    && (kv_desc[visit].kv_fmt == 2 || kv_desc[visit].kv_fmt == 3)) {
+                    n_sp = std::min(kInkAttnMaxSplits, std::max(1, (2 * k8_wave[stg] + 8 * M - 1) / (8 * M)));
+                    if (kv_desc[visit].kv_fmt == 2) {
+                        k_ink_flash_gqa_k8_tiled<8><<<dim3(kInkKVHeads, n_sp, M), 128, 0, st>>>(
+                            d_q, d_rel_table, d_sinks, kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
+                            d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
+                    } else {
+                        k_ink_flash_gqa_k8_tiled<4><<<dim3(kInkKVHeads, n_sp, M), 128, 0, st>>>(
+                            d_q, d_rel_table, d_sinks, kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
+                            d_attn_pm, d_attn_pl, d_attn_po, M, n_sp);
+                    }
+                    tiled_done = true;
+                }
                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                 bool tc_done = false;
                 if (!is_swa && !dpol_short_kv && sm120_cfg(m.primary_gpu).tc_attn && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
@@ -5142,7 +5235,9 @@ struct InkCudaRunner {
                                              (mode == 2) ? (deep ? d_tree_anc32 : d_tree_anc) : nullptr, (mode == 2) ? d_tree_dep : nullptr,
                                              deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_pm, d_attn_pl, d_attn_po, M);
                 }
-                if (tc_done) {
+                if (tiled_done) {
+                    k_ink_flash_gqa_merge<<<gr, 128, 0, st>>>(d_attn_pm, d_attn_pl, d_attn_po, d_gate_attn, d_attn_out, M, n_sp);
+                } else if (tc_done) {
                 } else if (mode == 2 && is_swa && M >= 2 && M <= 16 && d_tree_anc32 != nullptr && max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) {
                     n_sp = 8;
                     rtx5090::k_ink_flash_swa_tree_shared<<<dim3(kInkHeads, n_sp, (M + 7) / 8), 128, 0, st>>>(
@@ -5553,9 +5648,9 @@ struct InkCudaRunner {
             k_ink_add_f32<<<(n_add + 255) / 256, 256, 0, st>>>(d_moe_raw, d_peer_y_rx, n_add);
             prof_mark_end(5); prof_mark_start();
             run_sconv_uniform(d_moe_raw, m.d_sconv_mlp[ip], nullptr, d_cur, kInkHidden, 2 * kInkKVDim + kInkHidden, 0, true);
-        } else if (m.layer_has_host[ip] && m.hybrid.active && cur_stage == 0) {
+        } else if (m.layer_has_host[ip] && m.stage_hyb_for(cur_stage)->active) {
             launch_ink_moe_hybrid(
-                st, cublas, m.d_sec4, m.d_experts[ip], m.moe_info[ip], ip, m.hybrid,
+                st, cublas, m.sec4_stage(cur_stage), m.d_experts[ip], m.moe_info[ip], ip, *m.stage_hyb_for(cur_stage),
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.weight"),
                 (const float*)m.trunk_ptr_stage(cur_stage, p + ".mlp.gate.bias"),
                 d_moe_in, d_moe_raw, M, *cur_moe_ws, m.man.c.route_scale, (mode == 2));
@@ -6537,6 +6632,23 @@ struct InkCudaRunner {
     }
 
     // ---- Launch Full 48-Visit Forward (with Safe CUDA Graph Capture -> Eager Fallback, NEVER exit(3)!) ----
+    // The tier/pol bookkeeping after a step, for every stage of a layer-split pipeline (stage 0 on M = 1 decode
+    // went through its graph path already; a split runs eager, and every stage saw the row).
+    void hybrid_step_after(int rows) {
+        if (!m.hybrid.active || m.n_host_experts == 0 || rows <= 0) return;
+        if (m.ls_active) {
+            for (int s = 1; s < m.n_stages; ++s) {   // stage 0 keeps its own stream path below (its graph launches use it)
+                auto* h = m.stage_hyb[s];
+                if (!h || !h->active) continue;
+                INK_CK(cudaSetDevice(m.stage_gpu[s]));
+                h->step_after(rows, const_cast<uint8_t*>(m.sec4_stage(s)), m.d_experts, nullptr);
+            }
+            INK_CK(cudaSetDevice(m.stage_gpu[cur_stage]));
+            m.hybrid.step_after(rows, const_cast<uint8_t*>(m.sec4_stage(0)), m.d_experts, st);   // stage 0 = &hybrid, on its own stream
+        } else {
+            m.hybrid.step_after(rows, m.d_sec4, m.d_experts, st);
+        }
+    }
     void forward_seq(const int32_t* tok_ids, int p0, int M, int slot0, bool want_taps) {
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         cur_max_pos = p0 + M - 1;
@@ -6570,7 +6682,7 @@ struct InkCudaRunner {
                     use_cuda_graph = false;
                     std::fprintf(stderr, "[InkCUDA] CUDA Graph capture unavailable (err=%d): falling back to eager mode\n", (int)ge);
                     emit_48_visits(M, 0, slot0, p0, want_taps);
-                    if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(1, m.d_sec4, m.d_experts, st);
+                    hybrid_step_after(1);
                     return;
                 }
                 graph_cache.push_back({key, exec});
@@ -6588,7 +6700,7 @@ struct InkCudaRunner {
             return;
         }
         emit_48_visits(M, 0, slot0, p0, want_taps);
-        if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(M <= 16 ? M : 0, m.d_sec4, m.d_experts, st);
+        hybrid_step_after(M <= 16 ? M : 0);
         if (dbg_hash_on) dbg_hash_print("fwd", M, h_pos, nullptr, tok_ids, nullptr, -1);
         if (prof_enabled) {   // STRATA_INK_PROF=1: where one decode step goes (eager, events only), every 100 steps
             prof_flush();
@@ -6611,6 +6723,10 @@ struct InkCudaRunner {
     void pick_cold_lane() {
         auto& h = m.hybrid;
         if (h.lane_pref != 0 || !h.active || m.n_host_experts == 0) return;   // forced lane, or nothing is cold
+        for (int s = 0; s < (m.ls_active ? m.n_stages : 1); ++s) {
+            auto* hs = m.stage_hyb_for(s);
+            if (hs && hs->active) hs->set_lane(false);   // a layer-split pipeline decodes on the CPU lane (probe below is single-card only)
+        }
         if (m.ls_active || has_img_step) {
             std::fprintf(stderr, "[InkHybrid] cold experts: no launch probe on this configuration, computed on the CPU where they are\n");
             return;
@@ -6782,7 +6898,7 @@ struct InkCudaRunner {
             }
         }
         emit_48_visits(M, 2, slot0, p0, want_taps);
-        if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(M, m.d_sec4, m.d_experts, st);   // the hot tier learns from verify steps too
+        hybrid_step_after(M);   // the hot tier learns from verify steps too
         dbg_tree_print(tree, p0);
         dpol_short_kv = false;
     }
@@ -6848,7 +6964,7 @@ struct InkCudaRunner {
             return;
         }
         emit_48_visits(B, 1, 0, 0, want_taps);
-        if (m.hybrid.active && m.n_host_experts > 0) m.hybrid.step_after(B, m.d_sec4, m.d_experts, st);
+        hybrid_step_after(B);
         if (prof_enabled) {   // STRATA_INK_PROF=1: the batched decode step, every 50 steps
             prof_flush();
             if (++prof_steps % 50 == 0) {
