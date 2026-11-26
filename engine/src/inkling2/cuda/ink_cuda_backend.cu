@@ -110,6 +110,15 @@ public:
             st.active_slots = act;
             st.kv_dtype = kv_dtype_;
             model_.hybrid.stats_total(&st.expert_selections, &st.expert_misses);   // M = 1 (device counters) + batched path
+            for (int s = 1; s < model_.kMaxStages; ++s) {   // peer stages keep their own device counters of a layer split
+                if (!model_.stage_hyb[s] || !model_.stage_hyb[s]->active) continue;
+                uint64_t sel = 0, miss = 0;
+                INK_CK(cudaSetDevice(model_.stage_gpu[s]));   // read on the stage's own card
+                model_.stage_hyb[s]->stats_total(&sel, &miss);
+                cudaSetDevice(model_.primary_gpu);
+                st.expert_selections += sel;
+                st.expert_misses += miss;
+            }
         }
         return st;
     }
