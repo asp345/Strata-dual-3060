@@ -3,13 +3,19 @@
 Runs `serve/server.py` (OpenAI `/v1/chat/completions`, Anthropic `/v1/messages`, `/v1/models`, `/health`) as a systemd
 user service, with one resident `strata-inkling` engine over both cards.
 
-Measured on 2x RTX 3060 12 GB (GPU0 PCIe Gen3 x4, GPU1 Gen4 x16), SQ-15 (14.35 GB), 24 GB total VRAM:
+Measured on 2x RTX 3060 12 GB (GPU0 PCIe Gen3 x4, GPU1 Gen4 x16), SQ-15 (14.35 GB), 24 GB total VRAM, engine 0.1.71
+with the local patches of this branch:
 
 | context | prefill | decode | KV cache |
 |---|---|---|---|
-| 32K | 943 tok/s | 31.2 tok/s | VRAM |
-| 128K | 621 tok/s | 26.9 tok/s | VRAM |
-| 256K | 397 tok/s | 22.2 tok/s | VRAM (preallocated) |
+| 32K | 805 tok/s | 31.2 tok/s | VRAM |
+| 128K, chunk 512 | 557 tok/s | 26.8 tok/s | VRAM |
+| 128K, chunk 2048 | 620 tok/s | 26.8 tok/s | VRAM |
+| 256K | 396 tok/s | 22.2 tok/s | VRAM (preallocated) |
+
+Stock 0.1.71 on the same box, same runs: 29.4 / 22.5 / 22.5 / 10.5 tok/s decode, the 256K one spilling 24,064 of
+262,144 positions. The tiled decode kernel is worth +6% at 32K, +19% at 128K and, with the same spill, +26% at 256K;
+preallocating the KV removes the spill and takes 256K from 10.5 to 22.2.
 
 `IK2_KV_PREALLOC=1` is what makes 256K work: the elastic KV cache otherwise grows by allocating the larger buffers
 next to the old ones, so it stops at about half of what is free and spills the rest to host RAM (decode fell to

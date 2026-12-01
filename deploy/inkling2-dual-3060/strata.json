@@ -1,7 +1,7 @@
 {
   "arch": "inkling2_loop",
   "model_name": "inkling-2-mini-sq15",
-  "exe": "/home/asp345/dev/inkling-run/engine/strata-inkling-pre",
+  "exe": "/home/asp345/dev/inkling-run/engine/strata-inkling-0171p",
   "args": [
     "--native",
     "/home/asp345/dev/models-inkling/Inkling-2-Mini-SQ-15/Inkling-2-Mini-SQ-15.strata",
